@@ -19,6 +19,7 @@ package com.google.adk.flows.llmflows;
 import com.google.adk.agents.InvocationContext;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
+import com.google.api.client.util.Preconditions;
 import com.google.auto.value.AutoValue;
 import io.reactivex.rxjava3.core.Single;
 import java.util.Optional;
@@ -50,11 +51,16 @@ public interface ResponseProcessor {
      */
     public abstract Optional<String> transferToAgent();
 
-    /** Creates a new {@link ResponseProcessingResult}. */
     public static ResponseProcessingResult create(
-        LlmResponse updatedResponse, Iterable<Event> events, Optional<String> transferToAgent) {
+        LlmResponse updatedResponse, Iterable<Event> events, String transferToAgent) {
       return new AutoValue_ResponseProcessor_ResponseProcessingResult(
-          updatedResponse, events, transferToAgent);
+          updatedResponse, events, Optional.of(Preconditions.checkNotNull(transferToAgent)));
+    }
+
+    public static ResponseProcessingResult create(
+        LlmResponse updatedResponse, Iterable<Event> events) {
+      return new AutoValue_ResponseProcessor_ResponseProcessingResult(
+          updatedResponse, events, Optional.empty());
     }
   }
 
