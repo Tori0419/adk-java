@@ -35,6 +35,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.ContextKey;
 import io.opentelemetry.context.Scope;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.CompletableSource;
@@ -47,6 +48,7 @@ import io.reactivex.rxjava3.core.MaybeTransformer;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.core.SingleSource;
 import io.reactivex.rxjava3.core.SingleTransformer;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -56,6 +58,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -100,6 +103,9 @@ public class Tracing {
       AttributeKey.longKey("gen_ai.usage.input_tokens");
   private static final AttributeKey<Long> GEN_AI_USAGE_OUTPUT_TOKENS =
       AttributeKey.longKey("gen_ai.usage.output_tokens");
+
+  private static final ContextKey<String> AGENT_NAME_CONTEXT_KEY =
+      ContextKey.named("gen_ai.agent.name");
 
   private static final AttributeKey<String> ADK_TOOL_CALL_ARGS =
       AttributeKey.stringKey("gcp.vertex.agent.tool_call_args");
@@ -372,6 +378,33 @@ public class Tracing {
             });
   }
 
+  private static String getAgentName(Context context) {
+    String agentName = context.get(AGENT_NAME_CONTEXT_KEY);
+    if (agentName != null) {
+      return agentName;
+    }
+
+    return getAgentNameFromSpan(Span.fromContext(context));
+  }
+
+  @Nullable
+  private static String getAgentNameFromSpan(Span span) {
+    if (span == null || !span.getSpanContext().isValid()) {
+      return null;
+    }
+    try {
+      // Use reflection to try to get the attribute from a ReadableSpan (SDK implementation)
+      Method getAttributeMethod = span.getClass().getMethod("getAttribute", AttributeKey.class);
+      Object value = getAttributeMethod.invoke(span, GEN_AI_AGENT_NAME);
+      if (value instanceof String string) {
+        return string;
+      }
+    } catch (Exception ignored) {
+      // Not a ReadableSpan or other reflection issue
+    }
+    return null;
+  }
+
   /**
    * Gets the tracer.
    *
@@ -450,13 +483,85 @@ public class Tracing {
    * @return A TracerProvider configured for agent invocation.
    */
   public static <T> TracerProvider<T> traceAgent(
+      Context parent,
       String spanName,
       String agentName,
       String agentDescription,
       InvocationContext invocationContext) {
     return new TracerProvider<T>(spanName)
+        .setParent(parent)
+        .setAgentName(agentName)
         .configure(
             span -> traceAgentInvocation(span, agentName, agentDescription, invocationContext));
+  }
+
+  /**
+   * Returns a transformer that re-activates a given context for the duration of the stream's
+   * subscription.
+   *
+   * @param context The context to re-activate.
+   * @param <T> The type of the stream.
+   * @return A transformer that re-activates the context.
+   */
+  public static <T> ContextTransformer<T> withContext(Context context) {
+    return new ContextTransformer<>(context);
+  }
+
+  /**
+   * A transformer that re-activates a given context for the duration of the stream's subscription.
+   *
+   * @param <T> The type of the stream.
+   */
+  public static final class ContextTransformer<T>
+      implements FlowableTransformer<T, T>,
+          SingleTransformer<T, T>,
+          MaybeTransformer<T, T>,
+          CompletableTransformer {
+    private final Context context;
+
+    private ContextTransformer(Context context) {
+      this.context = context;
+    }
+
+    @Override
+    @SuppressWarnings("MustBeClosedChecker")
+    public Publisher<T> apply(Flowable<T> upstream) {
+      return Flowable.defer(
+          () -> {
+            Scope scope = context.makeCurrent();
+            return upstream.doFinally(scope::close);
+          });
+    }
+
+    @Override
+    @SuppressWarnings("MustBeClosedChecker")
+    public SingleSource<T> apply(Single<T> upstream) {
+      return Single.defer(
+          () -> {
+            Scope scope = context.makeCurrent();
+            return upstream.doFinally(scope::close);
+          });
+    }
+
+    @Override
+    @SuppressWarnings("MustBeClosedChecker")
+    public MaybeSource<T> apply(Maybe<T> upstream) {
+      return Maybe.defer(
+          () -> {
+            Scope scope = context.makeCurrent();
+            return upstream.doFinally(scope::close);
+          });
+    }
+
+    @Override
+    @SuppressWarnings("MustBeClosedChecker")
+    public CompletableSource apply(Completable upstream) {
+      return Completable.defer(
+          () -> {
+            Scope scope = context.makeCurrent();
+            return upstream.doFinally(scope::close);
+          });
+    }
   }
 
   /**
@@ -471,6 +576,7 @@ public class Tracing {
           CompletableTransformer {
     private final String spanName;
     private Context explicitParentContext;
+    private String agentName;
     private final List<Consumer<Span>> spanConfigurers = new ArrayList<>();
 
     private TracerProvider(String spanName) {
@@ -491,6 +597,12 @@ public class Tracing {
       return this;
     }
 
+    @CanIgnoreReturnValue
+    private TracerProvider<T> setAgentName(String agentName) {
+      this.agentName = agentName;
+      return this;
+    }
+
     private Context getParentContext() {
       return explicitParentContext != null ? explicitParentContext : Context.current();
     }
@@ -501,9 +613,33 @@ public class Tracing {
 
       @SuppressWarnings("MustBeClosedChecker")
       void start() {
-        span = tracer.spanBuilder(spanName).setParent(getParentContext()).startSpan();
+        Context parentContext = getParentContext();
+
+        // Propagate agent name from parent if possible
+        String agentNameToPropagate = TracerProvider.this.agentName;
+        if (agentNameToPropagate == null) {
+          agentNameToPropagate = getAgentName(parentContext);
+        }
+
+        span = tracer.spanBuilder(spanName).setParent(parentContext).startSpan();
+
+        if (agentNameToPropagate != null) {
+          span.setAttribute(GEN_AI_AGENT_NAME, agentNameToPropagate);
+        }
+
         spanConfigurers.forEach(c -> c.accept(span));
-        scope = span.makeCurrent();
+
+        // Try to capture the final agent name (might have been set by a configurer)
+        String finalAgentName = getAgentNameFromSpan(span);
+        if (finalAgentName == null) {
+          finalAgentName = agentNameToPropagate;
+        }
+
+        Context nextContext = parentContext.with(span);
+        if (finalAgentName != null) {
+          nextContext = nextContext.with(AGENT_NAME_CONTEXT_KEY, finalAgentName);
+        }
+        scope = nextContext.makeCurrent();
       }
 
       void end() {
@@ -521,7 +657,8 @@ public class Tracing {
       return Flowable.defer(
           () -> {
             TracingLifecycle lifecycle = new TracingLifecycle();
-            return upstream.doOnSubscribe(s -> lifecycle.start()).doFinally(lifecycle::end);
+            lifecycle.start();
+            return upstream.doFinally(lifecycle::end);
           });
     }
 
@@ -530,7 +667,8 @@ public class Tracing {
       return Single.defer(
           () -> {
             TracingLifecycle lifecycle = new TracingLifecycle();
-            return upstream.doOnSubscribe(s -> lifecycle.start()).doFinally(lifecycle::end);
+            lifecycle.start();
+            return upstream.doFinally(lifecycle::end);
           });
     }
 
@@ -539,7 +677,8 @@ public class Tracing {
       return Maybe.defer(
           () -> {
             TracingLifecycle lifecycle = new TracingLifecycle();
-            return upstream.doOnSubscribe(s -> lifecycle.start()).doFinally(lifecycle::end);
+            lifecycle.start();
+            return upstream.doFinally(lifecycle::end);
           });
     }
 
@@ -548,7 +687,8 @@ public class Tracing {
       return Completable.defer(
           () -> {
             TracingLifecycle lifecycle = new TracingLifecycle();
-            return upstream.doOnSubscribe(s -> lifecycle.start()).doFinally(lifecycle::end);
+            lifecycle.start();
+            return upstream.doFinally(lifecycle::end);
           });
     }
   }
