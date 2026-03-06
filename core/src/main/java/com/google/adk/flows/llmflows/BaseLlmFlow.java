@@ -188,20 +188,22 @@ public abstract class BaseLlmFlow implements BaseFlow {
                                   context, llmRequestBuilder, eventForCallbackUsage, exception)
                               .switchIfEmpty(Single.error(exception))
                               .toFlowable())
-                  .doOnNext(
-                      llmResp ->
-                          Tracing.traceCallLlm(
-                              context,
-                              eventForCallbackUsage.id(),
-                              llmRequestBuilder.build(),
-                              llmResp))
                   .doOnError(
                       error -> {
                         Span span = Span.current();
                         span.setStatus(StatusCode.ERROR, error.getMessage());
                         span.recordException(error);
                       })
-                  .compose(Tracing.trace("call_llm"))
+                  .compose(
+                      Tracing.<LlmResponse>trace("call_llm")
+                          .onSuccess(
+                              (span, llmResp) ->
+                                  Tracing.traceCallLlm(
+                                      span,
+                                      context,
+                                      eventForCallbackUsage.id(),
+                                      llmRequestBuilder.build(),
+                                      llmResp)))
                   .concatMap(
                       llmResp ->
                           handleAfterModelCallback(context, llmResp, eventForCallbackUsage)
